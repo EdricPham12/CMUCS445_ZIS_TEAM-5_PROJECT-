@@ -1,0 +1,140 @@
+name: noah-project-integrated
+
+services:
+  mysql:
+    image: mysql:8.0
+    command: --default-authentication-plugin=mysql_native_password
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: noah_webstore
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-proot"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: noah_finance
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/postgres_init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d noah_finance"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  legacy-adapter:
+    build: ./legacy_adapter
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_USER: root
+      MYSQL_PASSWORD: root
+      MYSQL_DATABASE: noah_webstore
+      INPUT_DIR: /app/input
+      PROCESSED_DIR: /app/processed
+      POLL_INTERVAL: 5
+    volumes:
+      - ./input:/app/input
+      - ./processed:/app/processed
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  order-api:
+    build: ./order_api
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_USER: root
+      MYSQL_PASSWORD: root
+      MYSQL_DATABASE: noah_webstore
+      RABBITMQ_HOST: rabbitmq
+      ORDER_QUEUE: order_queue
+    expose:
+      - "5000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  order-worker:
+    build: ./order_worker
+    restart: unless-stopped
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_USER: root
+      MYSQL_PASSWORD: root
+      MYSQL_DATABASE: noah_webstore
+      POSTGRES_HOST: postgres
+      POSTGRES_DATABASE: noah_finance
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      RABBITMQ_HOST: rabbitmq
+      ORDER_QUEUE: order_queue
+      PROCESSING_DELAY: 1.5
+    depends_on:
+      mysql:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  report-service:
+    build: ./module3/report_service
+    environment:
+      MYSQL_URL: mysql+pymysql://root:root@mysql:3306/noah_webstore
+      POSTGRES_URL: postgresql+psycopg2://postgres:postgres@postgres:5432/noah_finance
+    expose:
+      - "7000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  dashboard:
+    build: ./module3/dashboard
+    environment:
+      REPORT_API_URL: http://report-service:7000
+    ports:
+      - "8501:8501"
+    depends_on:
+      - report-service
+
+  kong:
+    image: kong:3.7
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/declarative/kong.yml
+      KONG_ADMIN_LISTEN: "off"
+      KONG_PROXY_LISTEN: "0.0.0.0:8000"
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./kong.yml:/kong/declarative/kong.yml:ro
+    depends_on:
+      - order-api
+      - report-service
+
+volumes:
+  mysql_data:
+  postgres_data:
